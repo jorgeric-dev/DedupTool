@@ -14,6 +14,10 @@
   </ItemGroup>
 
   <ItemGroup>
+    <None Include="../../data/batch-sample.json" Link="batch-sample.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="../../src/DedupTool/DedupTool.csproj" />
   </ItemGroup>
 

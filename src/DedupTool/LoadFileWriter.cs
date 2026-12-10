@@ -13,19 +13,31 @@ public static class LoadFileWriter
     public static string ToCsv(IEnumerable<LoadFileRow> rows)
     {
         // Ingest job expects LF line endings regardless of platform.
-        var sb = new StringBuilder();
-        sb.Append(Header).Append('\n');
-        foreach (var r in rows)
+        var csvBuilder = new StringBuilder();
+        csvBuilder.Append(Header).Append('\n');
+        foreach (var row in rows)
         {
-            sb.Append(string.Join(",",
-                r.DocId, r.FamilyId, r.ParentId, r.Custodian,
-                r.DocType, r.FileName, r.SentDate, r.Hash)).Append('\n');
+            csvBuilder.Append(string.Join(",",
+                EscapeCsvField(row.DocId), EscapeCsvField(row.FamilyId), EscapeCsvField(row.ParentId), EscapeCsvField(row.Custodian),
+                EscapeCsvField(row.DocType), EscapeCsvField(row.FileName), EscapeCsvField(row.SentDate), EscapeCsvField(row.Hash))).Append('\n');
         }
-        return sb.ToString();
+        return csvBuilder.ToString();
     }
 
-    public static void Write(string path, IEnumerable<LoadFileRow> rows)
+    /// <summary>
+    /// RFC 4180 quoting, applied only when a value needs it (comma, quote, CR/LF).
+    /// Plain values are written unchanged, so ordinary rows are byte-identical to before.
+    /// Previously a file name such as "Budget, final.xlsx" shifted every following column.
+    /// </summary>
+    internal static string EscapeCsvField(string? fieldValue)
     {
-        File.WriteAllText(path, ToCsv(rows));
+        if (string.IsNullOrEmpty(fieldValue)) return "";
+        if (fieldValue.IndexOfAny(new[] { ',', '"', '\r', '\n' }) < 0) return fieldValue;
+        return "\"" + fieldValue.Replace("\"", "\"\"") + "\"";
+    }
+
+    public static void Write(string loadFilePath, IEnumerable<LoadFileRow> rows)
+    {
+        File.WriteAllText(loadFilePath, ToCsv(rows));
     }
 }

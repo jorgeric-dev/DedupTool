@@ -8,4 +8,8 @@
     <RootNamespace>DedupTool</RootNamespace>
   </PropertyGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="DedupTool.Tests" />
+  </ItemGroup>
+
 </Project>

@@ -11,14 +11,31 @@ internal static class Program
             return 2;
         }
 
-        var options = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
-        var batch = JsonSerializer.Deserialize<Batch>(File.ReadAllText(args[0]), options)
-                    ?? throw new InvalidOperationException("Batch file was empty.");
+        var batchJsonPath = args[0];
+        var loadFileCsvPath = args[1];
 
-        var result = Deduper.Run(batch);
-        LoadFileWriter.Write(args[1], result.Rows);
+        var jsonOptions = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
+        Batch batch;
+        DedupResult dedupResult;
+        try
+        {
+            // Stream from disk rather than ReadAllText: avoids holding the raw JSON
+            // string and the object graph at the same time on large batches (SPEC §6.2).
+            using (var batchFileStream = File.OpenRead(batchJsonPath))
+            {
+                batch = JsonSerializer.Deserialize<Batch>(batchFileStream, jsonOptions)
+                        ?? throw new InvalidDataException("Batch file was empty.");
+            }
+            dedupResult = Deduper.Run(batch);
+        }
+        catch (Exception inputError) when (inputError is InvalidDataException or JsonException or IOException)
+        {
+            Console.Error.WriteLine($"error: {inputError.Message}");
+            return 1;
+        }
+        LoadFileWriter.Write(loadFileCsvPath, dedupResult.Rows);
 
-        Console.WriteLine($"{batch.BatchId}: {batch.Documents.Count} documents in, {result.Rows.Count} out, {result.Suppressed} suppressed as duplicates.");
+        Console.WriteLine($"{batch.BatchId}: {batch.Documents.Count} documents in, {dedupResult.Rows.Count} out, {dedupResult.Suppressed} suppressed as duplicates.");
         return 0;
     }
 }

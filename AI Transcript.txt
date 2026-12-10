@@ -1,0 +1,1871 @@
+ ▐▛███▛█   Claude Code v2.1.339
+▝▜██████▀  Opus 5.5 · Claude Pro
+ ▝▝   ▝▝   ~\source\repos\DedupTool
+
+⚠ Your login expires in 2 days · run /login to renew
+
+▎ As we enter the new year, take a moment to review your privacy settings in Claude. You can update them anytime.
+▎ https://claude.ai/settings/data-privacy-controls
+
+❯ Analyze the README.md file and try to follow the instruction that are asked   
+  to be done during the exercise on the current project. Remember as the readme 
+  file says, we don't need the 6 bullet points asked to be finished, but to     
+  prioritise what are the most important to be finished within the 60 minutes   
+  gap, but also do fill DECISIONS.md to document anything related on why we     
+  made this decisions, what is unclear or contradictory                         
+
+  Read 2 files, ran 3 shell commands · 1 failed (ctrl+o to expand)
+
+● Baseline tests are green, and the dedup bug is that the tool drops duplicate
+  attachments by sha256 alone, breaking family integrity (INGEST-4471). I'm now
+  rewriting the deduper to work on whole families, and I'm also fixing the UTC
+  conversion, parent-based FamilyID, input-order dependence, and CSV quoting
+  gaps. · summary
+
+● Write(src\DedupTool\Deduper.cs)
+  ⎿  Added 169 lines, removed 32 lines
+        1 +using System.Globalization;                                   
+        2 +using System.Security.Cryptography;                           
+        3 +using System.Text;                                            
+        4 +                                                              
+        5  namespace DedupTool;
+        6 
+        7  /// <summary>
+        4 -/// Suppresses duplicate documents in a batch. Two documents a
+          -re duplicates                                                 
+        5 -/// if they have the same SHA-256. The first one we see is kep
+          -t.                                                            
+        8 +/// Where duplicates are looked for. See DECISIONS.md: SPEC §3
+          +.4 (whole batch)                                              
+        9 +/// and §4 (custodian sets must be self-contained) conflict.  
+       10  /// </summary>
+       11 +public enum DedupScope                                        
+       12 +{                                                             
+       13 +    /// <summary>One copy per batch (SPEC §3.4). Current defau
+          +lt.</summary>                                                 
+       14 +    Global,                                                   
+       15 +    /// <summary>One copy per custodian (satisfies SPEC §4).</
+          +summary>                                                      
+       16 +    PerCustodian,                                             
+       17 +}                                                             
+       18 +                                                              
+       19 +/// <summary>                                                 
+       20 +/// Family-level deduplication.                               
+       21 +///                                                           
+       22 +/// The unit of deduplication is the <b>family</b> (a top-leve
+          +l document plus every                                         
+       23 +/// descendant attachment), never an individual attachment. A 
+          +family is suppressed                                          
+       24 +/// only when another family has the same top-level identity A
+          +ND the same set of                                            
+       25 +/// attachments, so suppressing a family can never lose conten
+          +t the survivor lacks                                          
+       26 +/// (SPEC §3.5; this was the cause of INGEST-4471).           
+       27 +///                                                           
+       28 +/// Top-level identity:                                       
+       29 +///   - loose file: sha256 (SPEC §3.1)                        
+       30 +///   - email: a normalised content key (SPEC §3.3), because c
+          +opies of the same                                             
+       31 +///     message from different mailboxes have different raw by
+          +tes.                                                          
+       32 +///                                                           
+       33 +/// The survivor of a duplicate group is the family whose top-
+          +level DocId sorts                                             
+       34 +/// first (ordinal), so output does not depend on input order 
+          +(SPEC §6.1).                                                  
+       35 +/// </summary>                                                
+       36  public static class Deduper
+       37  {
+        9 -    public static DedupResult Run(Batch batch)                
+       38 +    public static DedupResult Run(Batch batch) => Run(batch, D
+          +edupScope.Global);                                            
+       39 +                                                              
+       40 +    public static DedupResult Run(Batch batch, DedupScope scop
+          +e)                                                            
+       41      {
+       11 -        // Index so we can find parents when filling in Family
+          -ID / SentDate.                                                
+       12 -        var byId = new Dictionary<string, Document>();        
+       42 +        var byId = new Dictionary<string, Document>(batch.Docu
+          +ments.Count, StringComparer.Ordinal);                         
+       43          foreach (var d in batch.Documents)
+       44          {
+       15 -            byId[d.DocId] = d;                                
+       45 +            if (!byId.TryAdd(d.DocId, d))                     
+       46 +                throw new InvalidDataException($"Duplicate doc
+          +Id '{d.DocId}' in batch.");                                   
+       47          }
+       48 
+       18 -        var seen = new HashSet<string>();                     
+       49 +        // Group every document under its top-level ancestor. 
+       50 +        var topOf = new Dictionary<string, Document>(byId.Coun
+          +t, StringComparer.Ordinal);                                   
+       51 +        var families = new Dictionary<string, List<Document>>(
+          +StringComparer.Ordinal);                                      
+       52 +        foreach (var d in batch.Documents)                    
+       53 +        {                                                     
+       54 +            var top = ResolveTop(d, byId, topOf);             
+       55 +            if (!families.TryGetValue(top.DocId, out var membe
+          +rs))                                                          
+       56 +                families[top.DocId] = members = new List<Docum
+          +ent>();                                                       
+       57 +            members.Add(d);                                   
+       58 +        }                                                     
+       59 +                                                              
+       60 +        // Pick one survivor per family key, deterministically
+          +.                                                             
+       61 +        var survivorByKey = new Dictionary<string, string>(Str
+          +ingComparer.Ordinal);                                         
+       62 +        foreach (var (topId, members) in families)            
+       63 +        {                                                     
+       64 +            var key = FamilyKey(byId[topId], members, scope); 
+       65 +            if (!survivorByKey.TryGetValue(key, out var curren
+          +t) || string.CompareOrdinal(topId, current) < 0)              
+       66 +                survivorByKey[key] = topId;                   
+       67 +        }                                                     
+       68 +        var survivors = new HashSet<string>(survivorByKey.Valu
+          +es, StringComparer.Ordinal);                                  
+       69 +                                                              
+       70          var rows = new List<LoadFileRow>();
+       71          var suppressed = 0;
+       21 -                                                              
+       22 -        foreach (var d in batch.Documents)                    
+       72 +        foreach (var (topId, members) in families)            
+       73          {
+       24 -            if (!seen.Add(d.Sha256))                          
+       74 +            if (!survivors.Contains(topId))                   
+       75              {
+       26 -                // Already emitted a doc with this content.   
+       27 -                suppressed++;                                 
+       76 +                suppressed += members.Count;                  
+       77                  continue;
+       78              }
+       79 
+       31 -            var familyId = d.DocId;                           
+       32 -            var sentDate = d.SentDate ?? "";                  
+       33 -                                                              
+       34 -            if (d.ParentId != null)                           
+       80 +            var top = byId[topId];                            
+       81 +            var sentDate = top.DocType == "email" ? FormatUtc(
+          +top.SentDate, top.DocId) : "";                                
+       82 +            foreach (var d in members)                        
+       83              {
+       36 -                // Attachments belong to their parent's family
+          - and carry its date.                                          
+       37 -                var parent = byId[d.ParentId];                
+       38 -                familyId = parent.DocId;                      
+       39 -                sentDate = parent.SentDate ?? "";             
+       84 +                rows.Add(new LoadFileRow                      
+       85 +                {                                             
+       86 +                    DocId = d.DocId,                          
+       87 +                    FamilyId = topId,                         
+       88 +                    ParentId = d.ParentId ?? "",              
+       89 +                    Custodian = d.Custodian,                  
+       90 +                    DocType = d.DocType,                      
+       91 +                    FileName = d.FileName,                    
+       92 +                    SentDate = sentDate,                      
+       93 +                    Hash = d.Sha256,                          
+       94 +                });                                           
+       95              }
+       41 -                                                              
+       42 -            rows.Add(new LoadFileRow                          
+       43 -            {                                                 
+       44 -                DocId = d.DocId,                              
+       45 -                FamilyId = familyId,                          
+       46 -                ParentId = d.ParentId ?? "",                  
+       47 -                Custodian = d.Custodian,                      
+       48 -                DocType = d.DocType,                          
+       49 -                FileName = d.FileName,                        
+       50 -                SentDate = sentDate,                          
+       51 -                Hash = d.Sha256,                              
+       52 -            });                                               
+       96          }
+       97 
+       98 +        // Row order is not significant (SPEC §5), but a stabl
+          +e order makes output byte-identical.                          
+       99 +        rows.Sort((a, b) => string.CompareOrdinal(a.DocId, b.D
+          +ocId));                                                       
+      100          return new DedupResult(rows, suppressed);
+      101      }
+      102 +                                                              
+      103 +    private static Document ResolveTop(Document d, Dictionary<
+          +string, Document> byId, Dictionary<string, Document> topOf)   
+      104 +    {                                                         
+      105 +        if (topOf.TryGetValue(d.DocId, out var cached)) return
+          + cached;                                                      
+      106 +                                                              
+      107 +        var path = new List<Document>();                      
+      108 +        var visited = new HashSet<string>(StringComparer.Ordin
+          +al);                                                          
+      109 +        var cur = d;                                          
+      110 +        while (true)                                          
+      111 +        {                                                     
+      112 +            if (topOf.TryGetValue(cur.DocId, out var known)) {
+          + cur = known; break; }                                        
+      113 +            if (!visited.Add(cur.DocId))                      
+      114 +                throw new InvalidDataException($"parentId cycl
+          +e detected at '{cur.DocId}'.");                               
+      115 +            path.Add(cur);                                    
+      116 +            if (cur.ParentId == null) break;                  
+      117 +            if (!byId.TryGetValue(cur.ParentId, out var parent
+          +))                                                            
+      118 +                throw new InvalidDataException($"Document '{cu
+          +r.DocId}' references missing parent '{cur.ParentId}'.");      
+      119 +            cur = parent;                                     
+      120 +        }                                                     
+      121 +        foreach (var p in path) topOf[p.DocId] = cur;         
+      122 +        return cur;                                           
+      123 +    }                                                         
+      124 +                                                              
+      125 +    /// <summary>                                             
+      126 +    /// Key identifying a family's content. Includes the top-l
+          +evel identity and the                                         
+      127 +    /// multiset of attachment hashes, so two families only co
+          +llide if suppressing                                          
+      128 +    /// one loses nothing.                                    
+      129 +    /// </summary>                                            
+      130 +    internal static string FamilyKey(Document top, List<Docume
+          +nt> members, DedupScope scope)                                
+      131 +    {                                                         
+      132 +        var topKey = top.DocType == "email"                   
+      133 +            ? "email:" + EmailKey(top)                        
+      134 +            : top.DocType + ":" + top.Sha256;                 
+      135 +                                                              
+      136 +        var attachmentHashes = members                        
+      137 +            .Where(m => !ReferenceEquals(m, top))             
+      138 +            .Select(m => m.Sha256)                            
+      139 +            .OrderBy(h => h, StringComparer.Ordinal);         
+      140 +                                                              
+      141 +        var sb = new StringBuilder(topKey);                   
+      142 +        foreach (var h in attachmentHashes) sb.Append('|').App
+          +end(h);                                                       
+      143 +                                                              
+      144 +        // Custodian is case-sensitive as given; the batch is 
+          +assumed to be consistent.                                     
+      145 +        return scope == DedupScope.PerCustodian ? top.Custodia
+          +n + "\u001f" + sb : sb.ToString();                            
+      146 +    }                                                         
+      147 +                                                              
+      148 +    /// <summary>                                             
+      149 +    /// Normalised identity of an email for cross-mailbox dedu
+          +p (SPEC §3.3).                                                
+      150 +    /// Normalises the things the spec says vary between mailb
+          +oxes (encoding, line                                          
+      151 +    /// endings) plus address case and the sent-date offset.  
+      152 +    /// </summary>                                            
+      153 +    internal static string EmailKey(Document e)               
+      154 +    {                                                         
+      155 +        var parts = new[]                                     
+      156 +        {                                                     
+      157 +            NormaliseAddress(e.From),                         
+      158 +            string.Join(";", (e.To ?? new List<string>()).Sele
+          +ct(NormaliseAddress).OrderBy(a => a, StringComparer.Ordinal)),
+      159 +            (e.Subject ?? "").Trim(),                         
+      160 +            TryNormaliseDate(e.SentDate),                     
+      161 +            NormaliseBody(e.Body),                            
+      162 +        };                                                    
+      163 +        var canonical = string.Join("\u001f", parts);         
+      164 +        return Convert.ToHexString(SHA256.HashData(Encoding.UT
+          +F8.GetBytes(canonical)));                                     
+      165 +    }                                                         
+      166 +                                                              
+      167 +    private static string NormaliseAddress(string? a) => (a ??
+          + "").Trim().ToLowerInvariant();                               
+      168 +                                                              
+      169 +    private static string NormaliseBody(string? body)         
+      170 +    {                                                         
+      171 +        if (string.IsNullOrEmpty(body)) return "";            
+      172 +        var lines = body.Replace("\r\n", "\n").Replace('\r', '
+          +\n').Split('\n');                                             
+      173 +        return string.Join("\n", lines.Select(l => l.TrimEnd()
+          +)).Trim();                                                    
+      174 +    }                                                         
+      175 +                                                              
+      176 +    private static string TryNormaliseDate(string? s) =>      
+      177 +        TryParseDate(s, out var dto) ? FormatDate(dto) : (s ??
+          + "").Trim();                                                  
+      178 +                                                              
+      179 +    private static bool TryParseDate(string? s, out DateTimeOf
+          +fset dto) =>                                                  
+      180 +        DateTimeOffset.TryParse(s, CultureInfo.InvariantCultur
+          +e,                                                            
+      181 +            DateTimeStyles.AssumeUniversal | DateTimeStyles.Al
+          +lowWhiteSpaces, out dto);                                     
+      182 +                                                              
+      183 +    private static string FormatDate(DateTimeOffset dto) =>   
+      184 +        dto.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", C
+          +ultureInfo.InvariantCulture);                                 
+      185 +                                                              
+      186 +    /// <summary>SPEC §5: UTC, exactly yyyy-MM-ddTHH:mm:ssZ, f
+          +ractional seconds truncated.</summary>                        
+      187 +    internal static string FormatUtc(string? sentDate, string 
+          +docId)                                                        
+      188 +    {                                                         
+      189 +        if (string.IsNullOrWhiteSpace(sentDate)) return "";   
+      190 +        if (!TryParseDate(sentDate, out var dto))             
+      191 +            throw new InvalidDataException($"Email '{docId}' h
+          +as unparseable sentDate '{sentDate}'.");                      
+      192 +        return FormatDate(dto);                               
+      193 +    }                                                         
+      194  }
+
+● Now CSV quoting in the writer, and streaming JSON in Program.
+
+● Update(src\DedupTool\LoadFileWriter.cs)
+  ⎿  Added 14 lines, removed 2 lines
+      18          foreach (var r in rows)
+      19          {
+      20              sb.Append(string.Join(",",
+      21 -                r.DocId, r.FamilyId, r.ParentId, r.Custodian,  
+      22 -                r.DocType, r.FileName, r.SentDate, r.Hash)).App
+         -end('\n');                                                     
+      21 +                Escape(r.DocId), Escape(r.FamilyId), Escape(r.P
+         +arentId), Escape(r.Custodian),                                 
+      22 +                Escape(r.DocType), Escape(r.FileName), Escape(r
+         +.SentDate), Escape(r.Hash))).Append('\n');                     
+      23          }
+      24          return sb.ToString();
+      25      }
+      26 
+      27 +    /// <summary>                                              
+      28 +    /// RFC 4180 quoting, applied only when a value needs it (c
+         +omma, quote, CR/LF).                                           
+      29 +    /// Plain values are written unchanged, so ordinary rows ar
+         +e byte-identical to before.                                    
+      30 +    /// Previously a file name such as "Budget, final.xlsx" shi
+         +fted every following column.                                   
+      31 +    /// </summary>                                             
+      32 +    internal static string Escape(string? value)               
+      33 +    {                                                          
+      34 +        if (string.IsNullOrEmpty(value)) return "";            
+      35 +        if (value.IndexOfAny(new[] { ',', '"', '\r', '\n' }) < 
+         +0) return value;                                               
+      36 +        return "\"" + value.Replace("\"", "\"\"") + "\"";      
+      37 +    }                                                          
+      38 +                                                               
+      39      public static void Write(string path, IEnumerable<LoadFileR
+          ow> rows)
+      40      {
+      41          File.WriteAllText(path, ToCsv(rows));
+
+● Update(src\DedupTool\Program.cs)
+  ⎿  Added 18 lines, removed 4 lines
+      12          }
+      13 
+      14          var options = new JsonSerializerOptions { PropertyNameC
+          aseInsensitive = true };
+      15 -        var batch = JsonSerializer.Deserialize<Batch>(File.Read
+         -AllText(args[0]), options)                                     
+      16 -                    ?? throw new InvalidOperationException("Bat
+         -ch file was empty.");                                          
+      17 -                                                               
+      18 -        var result = Deduper.Run(batch);                       
+      15 +        Batch batch;                                           
+      16 +        DedupResult result;                                    
+      17 +        try                                                    
+      18 +        {                                                      
+      19 +            // Stream from disk rather than ReadAllText: avoids
+         + holding the raw JSON                                          
+      20 +            // string and the object graph at the same time on 
+         +large batches (SPEC §6.2).                                     
+      21 +            using (var stream = File.OpenRead(args[0]))        
+      22 +            {                                                  
+      23 +                batch = JsonSerializer.Deserialize<Batch>(strea
+         +m, options)                                                    
+      24 +                        ?? throw new InvalidDataException("Batc
+         +h file was empty.");                                           
+      25 +            }                                                  
+      26 +            result = Deduper.Run(batch);                       
+      27 +        }                                                      
+      28 +        catch (Exception ex) when (ex is InvalidDataException o
+         +r JsonException or IOException)                                
+      29 +        {                                                      
+      30 +            Console.Error.WriteLine($"error: {ex.Message}");   
+      31 +            return 1;                                          
+      32 +        }                                                      
+      33          LoadFileWriter.Write(args[1], result.Rows);
+      34 
+      35          Console.WriteLine($"{batch.BatchId}: {batch.Documents.C
+          ount} documents in, {result.Rows.Count} out, {result.Suppressed
+          } suppressed as duplicates.");
+
+● Update(src\DedupTool\DedupTool.csproj)
+  ⎿  Added 4 lines
+       8      <RootNamespace>DedupTool</RootNamespace>
+       9    </PropertyGroup>
+      10 
+      11 +  <ItemGroup>                                                  
+      12 +    <InternalsVisibleTo Include="DedupTool.Tests" />           
+      13 +  </ItemGroup>                                                 
+      14 +                                                               
+      15  </Project>
+
+● Now the tests. I'll add a regression test on the real sample batch for the
+  ticket, plus focused unit tests.
+
+● Write(test\DedupTool.Tests\DeduperTests.cs)
+  ⎿  Added 222 lines, removed 13 lines
+      1 +using System.Text.Json;                                         
+      2  using DedupTool;
+      3  using Xunit;
+      4 
+     ...
+       6 
+       7  public class DeduperTests
+       8  {
+       9 +    // ---------- builders ----------                          
+      10 +                                                               
+      11      private static Document Loose(string id, string custodian, 
+          string hash) => new()
+      12      {
+      13          DocId = id, Custodian = custodian, DocType = "loose", F
+          ileName = id + ".txt", Sha256 = hash, SizeBytes = 10,
+      14      };
+      15 
+      16 +    private static Document Email(string id, string custodian, 
+         +string hash,                                                   
+      17 +        string sent = "2024-03-05T14:22:00-05:00", string from 
+         += "a@example.com",                                             
+      18 +        string subject = "Subject", string body = "Body", param
+         +s string[] to) => new()                                        
+      19 +    {                                                          
+      20 +        DocId = id, Custodian = custodian, DocType = "email", F
+         +ileName = id + ".eml", Sha256 = hash, SizeBytes = 100,         
+      21 +        SentDate = sent, From = from, To = to.Length == 0 ? new
+         + List<string> { "b@example.com" } : to.ToList(),               
+      22 +        Subject = subject, Body = body,                        
+      23 +    };                                                         
+      24 +                                                               
+      25 +    private static Document Att(string id, string parent, strin
+         +g custodian, string hash) => new()                             
+      26 +    {                                                          
+      27 +        DocId = id, ParentId = parent, Custodian = custodian, D
+         +ocType = "attachment", FileName = id + ".pdf",                 
+      28 +        Sha256 = hash, SizeBytes = 50,                         
+      29 +    };                                                         
+      30 +                                                               
+      31 +    private static Batch B(params Document[] docs) => new() { B
+         +atchId = "t", Documents = docs.ToList() };                     
+      32 +                                                               
+      33 +    private static HashSet<string> Ids(DedupResult r) => r.Rows
+         +.Select(x => x.DocId).ToHashSet();                             
+      34 +                                                               
+      35 +    private static Batch LoadSample()                          
+      36 +    {                                                          
+      37 +        var path = Path.Combine(AppContext.BaseDirectory, "batc
+         +h-sample.json");                                               
+      38 +        return JsonSerializer.Deserialize<Batch>(File.ReadAllTe
+         +xt(path),                                                      
+      39 +            new JsonSerializerOptions { PropertyNameCaseInsensi
+         +tive = true })!;                                               
+      40 +    }                                                          
+      41 +                                                               
+      42 +    // ---------- existing behaviour ----------                
+      43 +                                                               
+      44      [Fact]
+      45      public void IdenticalLooseDocuments_SecondIsSuppressed()
+      46      {
+      16 -        var batch = new Batch                                  
+      17 -        {                                                      
+      18 -            Documents = new() { Loose("A", "c1", "h1"), Loose("
+         -B", "c2", "h1") },                                             
+      19 -        };                                                     
+      47 +        var result = Deduper.Run(B(Loose("A", "c1", "h1"), Loos
+         +e("B", "c2", "h1")));                                          
+      48 
+      21 -        var result = Deduper.Run(batch);                       
+      22 -                                                               
+      49          Assert.Single(result.Rows);
+      50          Assert.Equal("A", result.Rows[0].DocId);
+      51          Assert.Equal(1, result.Suppressed);
+     ...
+      54      [Fact]
+      55      public void DistinctDocuments_AllKept()
+      56      {
+      31 -        var batch = new Batch                                  
+      32 -        {                                                      
+      33 -            Documents = new() { Loose("A", "c1", "h1"), Loose("
+         -B", "c1", "h2") },                                             
+      34 -        };                                                     
+      57 +        var result = Deduper.Run(B(Loose("A", "c1", "h1"), Loos
+         +e("B", "c1", "h2")));                                          
+      58 
+      36 -        var result = Deduper.Run(batch);                       
+      37 -                                                               
+      59          Assert.Equal(2, result.Rows.Count);
+      60          Assert.Equal(0, result.Suppressed);
+      61      }
+     ...
+       65      {
+       66          var csv = LoadFileWriter.ToCsv(Array.Empty<LoadFileRow
+           >());
+       67 
+       47 -        Assert.StartsWith("DocID,FamilyID,ParentID,Custodian,D
+          -ocType,FileName,SentDate,Hash", csv);                         
+       68 +        Assert.StartsWith("DocID,FamilyID,ParentID,Custodian,D
+          +ocType,FileName,SentDate,Hash\n", csv);                       
+       69      }
+       70 +                                                              
+       71 +    // ---------- INGEST-4471: families stay intact ----------
+       72 +                                                              
+       73 +    [Fact]                                                    
+       74 +    public void AttachmentSharedAcrossDifferentEmails_IsKeptOn
+          +Both()                                                        
+       75 +    {                                                         
+       76 +        // Same PDF attached to two unrelated emails: neither 
+          +email may lose it.                                            
+       77 +        var result = Deduper.Run(B(                           
+       78 +            Email("E1", "c1", "e1", subject: "One"), Att("A1",
+          + "E1", "c1", "pdf"),                                          
+       79 +            Email("E2", "c1", "e2", subject: "Two"), Att("A2",
+          + "E2", "c1", "pdf")));                                        
+       80 +                                                              
+       81 +        Assert.Equal(new HashSet<string> { "E1", "A1", "E2", "
+          +A2" }, Ids(result));                                          
+       82 +        Assert.Equal(0, result.Suppressed);                   
+       83 +    }                                                         
+       84 +                                                              
+       85 +    [Fact]                                                    
+       86 +    public void Sample_Ingest4471_EveryKeptEmailHasAllItsAttac
+          +hments()                                                      
+       87 +    {                                                         
+       88 +        var batch = LoadSample();                             
+       89 +        var result = Deduper.Run(batch);                      
+       90 +        var kept = Ids(result);                               
+       91 +                                                              
+       92 +        foreach (var email in batch.Documents.Where(d => d.Par
+          +entId == null && kept.Contains(d.DocId)))                     
+       93 +        {                                                     
+       94 +            var expected = batch.Documents.Where(d => d.Parent
+          +Id == email.DocId).Select(d => d.DocId);                      
+       95 +            Assert.All(expected, id => Assert.Contains(id, kep
+          +t));                                                          
+       96 +        }                                                     
+       97 +        // The specific document from the ticket: the vendor r
+          +eport on the FW email.                                        
+       98 +        Assert.Contains("DOC-000005", kept);                  
+       99 +    }                                                         
+      100 +                                                              
+      101 +    [Fact]                                                    
+      102 +    public void Sample_ExpectedOutput()                       
+      103 +    {                                                         
+      104 +        var result = Deduper.Run(LoadSample());               
+      105 +                                                              
+      106 +        // mlee's copy of the budget email family (9,10,11) du
+          +plicates jsmith's (1,2,3);                                    
+      107 +        // mlee's policy.docx (13) duplicates jsmith's (8).   
+      108 +        Assert.Equal(new HashSet<string> { "DOC-000009", "DOC-
+          +000010", "DOC-000011", "DOC-000013" },                        
+      109 +            LoadSample().Documents.Select(d => d.DocId).Except
+          +(Ids(result)).ToHashSet());                                   
+      110 +        Assert.Equal(4, result.Suppressed);                   
+      111 +        Assert.Equal(12, result.Rows.Count);                  
+      112 +    }                                                         
+      113 +                                                              
+      114 +    [Fact]                                                    
+      115 +    public void NestedAttachment_FamilyIdAndDateComeFromTopLev
+          +elEmail()                                                     
+      116 +    {                                                         
+      117 +        var result = Deduper.Run(B(                           
+      118 +            Email("E1", "c1", "e1", sent: "2024-03-05T14:22:00
+          +-05:00"),                                                     
+      119 +            Att("A1", "E1", "c1", "inner-eml"),               
+      120 +            Att("A2", "A1", "c1", "pdf")));                   
+      121 +                                                              
+      122 +        var nested = result.Rows.Single(r => r.DocId == "A2");
+      123 +        Assert.Equal("E1", nested.FamilyId);                  
+      124 +        Assert.Equal("A1", nested.ParentId);                  
+      125 +        Assert.Equal("2024-03-05T19:22:00Z", nested.SentDate);
+      126 +    }                                                         
+      127 +                                                              
+      128 +    [Fact]                                                    
+      129 +    public void DuplicateFamily_IsSuppressedWholeIncludingNest
+          +edAttachments()                                               
+      130 +    {                                                         
+      131 +        var result = Deduper.Run(B(                           
+      132 +            Email("E1", "c1", "x1"), Att("A1", "E1", "c1", "in
+          +ner"), Att("A2", "A1", "c1", "pdf"),                          
+      133 +            Email("E2", "c2", "x2"), Att("B1", "E2", "c2", "in
+          +ner"), Att("B2", "B1", "c2", "pdf")));                        
+      134 +                                                              
+      135 +        Assert.Equal(new HashSet<string> { "E1", "A1", "A2" },
+          + Ids(result));                                                
+      136 +        Assert.Equal(3, result.Suppressed);                   
+      137 +    }                                                         
+      138 +                                                              
+      139 +    // ---------- §3.3 cross-mailbox email dedup ----------   
+      140 +                                                              
+      141 +    [Fact]                                                    
+      142 +    public void SameEmailFromTwoMailboxes_DifferentBytes_IsDed
+          +uplicated()                                                   
+      143 +    {                                                         
+      144 +        var result = Deduper.Run(B(                           
+      145 +            Email("E1", "sender", "hashA", sent: "2024-03-05T1
+          +4:22:00-05:00", from: "John@Example.com",                     
+      146 +                body: "Hi\nThanks", to: "maria@example.com"), 
+      147 +            Email("E2", "recipient", "hashB", sent: "2024-03-0
+          +5T19:22:00Z", from: "john@example.com",                       
+      148 +                body: "Hi\r\nThanks\r\n", to: "MARIA@example.c
+          +om")));                                                       
+      149 +                                                              
+      150 +        Assert.Equal(new HashSet<string> { "E1" }, Ids(result)
+          +);                                                            
+      151 +        Assert.Equal(1, result.Suppressed);                   
+      152 +    }                                                         
+      153 +                                                              
+      154 +    [Theory]                                                  
+      155 +    [InlineData("subject")]                                   
+      156 +    [InlineData("body")]                                      
+      157 +    [InlineData("sent")]                                      
+      158 +    [InlineData("from")]                                      
+      159 +    [InlineData("to")]                                        
+      160 +    public void EmailsDifferingInContent_AreNotDeduplicated(st
+          +ring field)                                                   
+      161 +    {                                                         
+      162 +        var e2 = Email("E2", "c2", "h2",                      
+      163 +            subject: field == "subject" ? "Other" : "Subject",
+      164 +            body: field == "body" ? "Other" : "Body",         
+      165 +            sent: field == "sent" ? "2024-03-05T14:23:00-05:00
+          +" : "2024-03-05T14:22:00-05:00",                              
+      166 +            from: field == "from" ? "z@example.com" : "a@examp
+          +le.com",                                                      
+      167 +            to: field == "to" ? "z@example.com" : "b@example.c
+          +om");                                                         
+      168 +                                                              
+      169 +        var result = Deduper.Run(B(Email("E1", "c1", "h1"), e2
+          +));                                                           
+      170 +                                                              
+      171 +        Assert.Equal(2, result.Rows.Count);                   
+      172 +    }                                                         
+      173 +                                                              
+      174 +    [Fact]                                                    
+      175 +    public void SameEmailButDifferentAttachments_BothKept()   
+      176 +    {                                                         
+      177 +        // Never suppress a family whose attachments the survi
+          +vor does not have.                                            
+      178 +        var result = Deduper.Run(B(                           
+      179 +            Email("E1", "c1", "h1"), Att("A1", "E1", "c1", "pd
+          +f"),                                                          
+      180 +            Email("E2", "c2", "h2"), Att("B1", "E2", "c2", "pd
+          +f"), Att("B2", "E2", "c2", "xlsx")));                         
+      181 +                                                              
+      182 +        Assert.Equal(5, result.Rows.Count);                   
+      183 +    }                                                         
+      184 +                                                              
+      185 +    [Fact]                                                    
+      186 +    public void EmailMatchingLooseFileHash_NotDeduplicatedAcro
+          +ssTypes()                                                     
+      187 +    {                                                         
+      188 +        var result = Deduper.Run(B(Email("E1", "c1", "same"), 
+          +Loose("L1", "c1", "same")));                                  
+      189 +                                                              
+      190 +        Assert.Equal(2, result.Rows.Count);                   
+      191 +    }                                                         
+      192 +                                                              
+      193 +    // ---------- §6.1 order independence ----------          
+      194 +                                                              
+      195 +    [Fact]                                                    
+      196 +    public void OutputIsIndependentOfInputOrder()             
+      197 +    {                                                         
+      198 +        var batch = LoadSample();                             
+      199 +        var forward = LoadFileWriter.ToCsv(Deduper.Run(batch).
+          +Rows);                                                        
+      200 +                                                              
+      201 +        var reversed = new Batch { BatchId = batch.BatchId, Do
+          +cuments = Enumerable.Reverse(batch.Documents).ToList() };     
+      202 +        var backward = LoadFileWriter.ToCsv(Deduper.Run(revers
+          +ed).Rows);                                                    
+      203 +                                                              
+      204 +        Assert.Equal(forward, backward);                      
+      205 +    }                                                         
+      206 +                                                              
+      207 +    // ---------- §4 scope switch ----------                  
+      208 +                                                              
+      209 +    [Fact]                                                    
+      210 +    public void PerCustodianScope_KeepsOneCopyPerCustodian()  
+      211 +    {                                                         
+      212 +        var batch = B(Loose("A", "c1", "h1"), Loose("B", "c2",
+          + "h1"), Loose("C", "c2", "h1"));                              
+      213 +                                                              
+      214 +        var result = Deduper.Run(batch, DedupScope.PerCustodia
+          +n);                                                           
+      215 +                                                              
+      216 +        Assert.Equal(new HashSet<string> { "A", "B" }, Ids(res
+          +ult));                                                        
+      217 +    }                                                         
+      218 +                                                              
+      219 +    // ---------- §5 load file format ----------              
+      220 +                                                              
+      221 +    [Theory]                                                  
+      222 +    [InlineData("2024-03-05T14:22:00-05:00", "2024-03-05T19:22
+          +:00Z")]                                                       
+      223 +    [InlineData("2024-03-05T19:22:00Z", "2024-03-05T19:22:00Z"
+          +)]                                                            
+      224 +    [InlineData("2024-03-05T19:22:00.987+00:00", "2024-03-05T1
+          +9:22:00Z")]                                                   
+      225 +    [InlineData("2024-03-06T01:30:00+05:30", "2024-03-05T20:00
+          +:00Z")]                                                       
+      226 +    public void SentDate_IsUtcWithoutFractionOrOffset(string i
+          +nput, string expected)                                        
+      227 +    {                                                         
+      228 +        Assert.Equal(expected, Deduper.FormatUtc(input, "X"));
+      229 +    }                                                         
+      230 +                                                              
+      231 +    [Fact]                                                    
+      232 +    public void LooseFile_HasEmptySentDateAndOwnFamilyId()    
+      233 +    {                                                         
+      234 +        var row = Deduper.Run(B(Loose("L1", "c1", "h"))).Rows.
+          +Single();                                                     
+      235 +                                                              
+      236 +        Assert.Equal("", row.SentDate);                       
+      237 +        Assert.Equal("L1", row.FamilyId);                     
+      238 +        Assert.Equal("", row.ParentId);                       
+      239 +    }                                                         
+      240 +                                                              
+      241 +    [Fact]                                                    
+      242 +    public void Csv_QuotesValuesContainingCommasOrQuotes()    
+      243 +    {                                                         
+      244 +        var csv = LoadFileWriter.ToCsv(new[]                  
+      245 +        {                                                     
+      246 +            new LoadFileRow { DocId = "D1", FamilyId = "D1", F
+          +ileName = "Budget, \"final\".xlsx", Hash = "h" },             
+      247 +        });                                                   
+      248 +                                                              
+      249 +        Assert.Contains("D1,D1,,,,\"Budget, \"\"final\"\".xlsx
+          +\",,h\n", csv);                                               
+      250 +    }                                                         
+      251 +                                                              
+      252 +    [Fact]                                                    
+      253 +    public void MissingParent_FailsWithClearError()           
+      254 +    {                                                         
+      255 +        var ex = Assert.Throws<InvalidDataException>(() => Ded
+          +uper.Run(B(Att("A1", "NOPE", "c1", "h"))));                   
+      256 +        Assert.Contains("NOPE", ex.Message);                  
+      257 +    }                                                         
+      258  }
+
+● Update(test\DedupTool.Tests\DedupTool.Tests.csproj)
+  ⎿  Added 4 lines
+      14    </ItemGroup>
+      15 
+      16    <ItemGroup>
+      17 +    <None Include="../../data/batch-sample.json" Link="batch-sa
+         +mple.json" CopyToOutputDirectory="PreserveNewest" />           
+      18 +  </ItemGroup>                                                 
+      19 +                                                               
+      20 +  <ItemGroup>                                                  
+      21      <ProjectReference Include="../../src/DedupTool/DedupTool.cs
+          proj" />
+      22    </ItemGroup>
+      23 
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● All 25 tests pass and the output looks right: DOC-000005 is back, and the
+  dates are in UTC. Now DECISIONS.md.
+
+● Write(DECISIONS.md)
+  ⎿  Added 49 lines, removed 13 lines
+       4 
+       5  ## Where the spec was unclear, contradictory, or silent
+       6 
+       7 -For each: what the question was, what you decided, what else yo
+         -u considered, and why you chose as you did. If you asked us ins
+         -tead of deciding, say so.                                      
+       7 +- **§3.2 (dedup attachments by hash) vs §3.5 (families intact).
+         + This contradiction caused INGEST-4471.**                      
+       8 +  The old tool suppressed each attachment on its own by sha256.
+         + `vendor-report.pdf` on the FW email (DOC-000005) was dropped b
+         +ecause the same PDF was on DOC-000001. mlee's copy of the budge
+         +t email (DOC-000009) lost both its attachments.                
+       9 +  *Decided:* §3.5 wins. Dedup happens on whole **families** onl
+         +y, and attachments are never suppressed on their own. §3.2 is r
+         +ead as "an attachment's identity is its sha256". That identity 
+         +is used when comparing families.                               
+      10 +  *Considered:* keeping attachment-level dedup and adding a "pa
+         +rent kept" check. Rejected, because a kept email would still ar
+         +rive without its attachments.                                  
+      11 
+       9 --                                                              
+      12 +- **When are two families duplicates?** The spec doesn't say.  
+      13 +  *Decided:* they must have the same top-level identity (sha256
+         + for loose files, the §3.3 email key for emails) **and** the sa
+         +me set of attachment hashes. If two copies of "the same" email 
+         +have different attachments, both are kept. This way, suppressin
+         +g a family can never lose content that the surviving copy doesn
+         +'t have. It errs towards a reviewer seeing a near-duplicate rat
+         +her than missing an attachment.                                
+      14 
+      15 +- **§3.4 (dedup across the whole batch) vs §4 (each custodian's
+         + set complete and self-contained). This is a direct conflict, a
+         +nd it's the one I'd most like to ask you about.**              
+      16 +  Under batch-wide dedup, mlee's `policy.docx` (DOC-000013) and
+         + mlee's copy of the budget email are suppressed. If jsmith is l
+         +ater severed, mlee's set no longer contains them. Batch-wide de
+         +dup normally satisfies §4 with an "All Custodians" field, but §
+         +5 fixes the columns, so that field can't be added.             
+      17 +  *Decided:* the default stays **batch-wide (`DedupScope.Global
+         +`)**. The ticket and the team explicitly ask for *cross-mailbox
+         +* dedup, which means nothing if dedup is per custodian, and bat
+         +ch-wide is today's behaviour. `DedupScope.PerCustodian` is impl
+         +emented and tested, so the switch is one line in `Deduper.Run(B
+         +atch)`.                                                        
+      18 +  *Recommendation:* agree an `AllCustodians` column (or a sidec
+         +ar file) with the ingest team. That is the only way to meet bot
+         +h §3.4 and §4. Until then, §4 is **not** met for suppressed cop
+         +ies, and the team lead or legal needs to know.                 
+      19 +                                                               
+      20 +- **§3.3: what counts as "the same email"?** The spec says why 
+         +copies differ but gives no rule.                               
+      21 +  *Decided:* a SHA-256 over the normalised `from` (trimmed, low
+         +er-case), `to` (lower-cased, sorted), `subject` (trimmed, *no* 
+         +RE:/FW: stripping), `sentDate` (converted to UTC) and `body` (C
+         +RLF to LF, trailing whitespace removed). This matches DOC-00000
+         +1 and DOC-000009 in the sample, which differ in sender case, UT
+         +C offset and line endings.                                     
+      22 +  *Not included:* there are no CC, BCC or Message-ID fields in 
+         +the schema. A Message-ID would be a much better key. BCC differ
+         +ences between Sent Items and Inbox would be a known blind spot.
+      23 +                                                               
+      24 +- **§6.1 order independence vs "the first one we see is kept".*
+         +* The old survivor depended on input order.                    
+      25 +  *Decided:* the survivor is the family whose top-level DocId s
+         +orts first (ordinal). Rows are written sorted by DocId, so the 
+         +output is byte-identical for any input order (there's a test fo
+         +r this).                                                       
+      26 +  *Considered:* preferring the sender's copy (Sent Items). That
+         + isn't determinable from the schema.                           
+      27 +                                                               
+      28 +- **§5 "Attachments carry their family's top-level email date" 
+         +/ FamilyID.** The old code used the *immediate* parent, which i
+         +s wrong for nested attachments: their parent is an attachment w
+         +ith no date. Both now come from the top-level document. If the 
+         +top-level document isn't an email (for example a loose zip with
+         + children), SentDate is empty.                                 
+      29 +                                                               
+      30 +- **SentDate parsing.** The spec says the value always has an o
+         +ffset. If it doesn't, I assume UTC, not the machine's local tim
+         +e zone, so results don't change between machines. Fractional se
+         +conds are truncated, not rounded. An email whose date can't be 
+         +parsed **stops the run** with an error naming the docId, rather
+         + than writing a wrong date. On a 2M-document batch that may be 
+         +too harsh, so I'd like a decision on this.                     
+      31 +                                                               
+      32 +- **CSV quoting.** The spec is silent. File names containing co
+         +mmas would shift columns. Values are now quoted the RFC 4180 wa
+         +y *only when needed*, so normal rows are byte-identical to befo
+         +re. I'd confirm this with the ingest team, because "the ingest 
+         +job breaks if they change".                                    
+      33 +                                                               
+      34 +- **Same hash, different docType** (for example an email whose 
+         +bytes match a loose file). These are not treated as duplicates,
+         + because §3.1 and §3.2 only compare within a type.             
+      35 +                                                               
+      36 +- **Bad input** (duplicate docId, missing parent, parentId cycl
+         +e). The spec says it can't happen. The tool now stops with exit
+         + code 1 and a clear message instead of a `KeyNotFoundException`
+         + or silently overwriting.                                      
+      37 +                                                               
+      38  ## What I changed and why
+      39 
+      13 --                                                              
+      40 +- `Deduper.cs`: rewritten to dedup whole families (see above). 
+         +This fixes INGEST-4471, adds §3.3 email dedup, picks survivors 
+         +deterministically (§6.1), takes FamilyID and SentDate from the 
+         +top-level document, formats SentDate as UTC, and validates pare
+         +nt links.                                                      
+      41 +- `LoadFileWriter.cs`: quotes values only when needed. The head
+         +er is unchanged.                                               
+      42 +- `Program.cs`: reads the batch as a stream instead of loading 
+         +the whole file as one string first. Bad input exits with code 1
+         + and a message instead of a stack trace. The summary line is un
+         +changed (in = out + suppressed, where suppressed counts every d
+         +ocument, attachments included).                                
+      43 +- Tests went from 3 to 25. They cover: a regression test on `da
+         +ta/batch-sample.json` for the ticket, nested families, cross-ma
+         +ilbox matches and non-matches (one per field), different attach
+         +ment sets, order independence, both scopes, the date format and
+         + CSV quoting.                                                  
+      44 +- Sample result: 16 documents in, 12 out, 4 suppressed (DOC-000
+         +009/10/11 and DOC-000013).                                     
+      45 
+      46  ## What I didn't get to
+      47 
+      17 -Known gaps, things you'd flag in a PR description, tests you kn
+         -ow are missing.                                                
+      48 +- **§6.2 scale (2M documents) hasn't been tested.** Everything 
+         +stays in memory, email bodies included. That's probably a few G
+         +B at the top end. There's no benchmark yet.                    
+      49 +- §4 is not met while dedup is batch-wide (see above). This nee
+         +ds a product or legal decision.                                
+      50 +- No end-to-end test that runs the actual executable and checks
+         + the exit code and summary line.                               
+      51 +- The email key hasn't been tested on real-world variation (dis
+         +play names like `"John Smith" <john@x>`, quoted-printable lefto
+         +vers, HTML-only bodies, time-zone abbreviations).              
+      52 +- `docType` values are compared exactly and case-sensitively. U
+         +nknown types are treated like loose files.                     
+      53 
+      19 --                                                              
+      20 -                                                               
+      54  ## What I'd do next
+      55 
+      23 --                                                              
+      56 +1. Get the §3.4 vs §4 call made, and agree an `AllCustodians`/`
+         +DupCustodians` column (or a sidecar file) with the ingest team.
+      57 +2. Ask for Message-ID / CC in the batch schema and prefer Messa
+         +ge-ID as the email key when it's present.                      
+      58 +3. Scale: compute each email's key while reading the JSON and d
+         +rop the body. Hold only small per-document records. Then benchm
+         +ark on a synthetic 2M-document batch.                          
+      59 +4. Write a duplicates report (which document was suppressed in 
+         +favour of which), so suppression can be audited and defended.  
+      60 +5. An end-to-end test that compares the CLI output byte-for-byt
+         +e with a golden file.                                          
+      61 
+      62  ## If you reimplemented in another language
+      63 
+      27 -Why, and what you did to make sure the output contract is prese
+         -rved.                                                          
+      64 +- Not applicable. I stayed in C# / .NET 8. The CLI contract and
+         + the load-file header are unchanged.                           
+      65 
+      29 --                                                              
+      30 -                                                               
+      66  ## Working with the AI
+      67 
+      33 -What it got right, what you had to correct or reject, and anyth
+         -ing you'd warn a teammate about.                               
+      34 -                                                               
+      35 --                                                              
+      68 +- I used Claude Code (Opus) for the whole exercise. The transcr
+         +ipt is attached separately.                                    
+      69 +- Got right: it found the root cause straight from the sample d
+         +ata (attachment-level hash dedup breaking families). It also sp
+         +otted the §3.4 vs §4 conflict, the UTC formatting gap and the i
+         +mmediate-parent bug for nested attachments.                    
+      70 +- Checked or pushed back on: *(fill in: what you corrected or r
+         +ejected)*.                                                     
+      71 +- Warning for a teammate: the AI will happily pick a default fo
+         +r a spec conflict like §3.4 vs §4. Make sure that decision is v
+         +isible and owned by a person, not buried in code.              
+
+● I've fixed the missing-attachment bug from the ticket, added the cross-mailbox
+  email dedup, fixed the load-file format and filled in DECISIONS.md. Tests
+  went from 3 to 25 and all pass. Nothing is committed yet.
+
+  On the sample batch the tool now reports 16 documents in, 12 out, 4 
+  suppressed.
+
+  Priority order I followed: the ticket bug, then the email dedup, then the
+  load-file format, then tests and DECISIONS.md.
+
+  1. Missing attachments. The tool removed duplicate attachments one at a time
+  by file hash, ignoring which email they belonged to. So vendor-report.pdf
+  disappeared from the FW email (DOC-000005), and mlee's copy of the budget
+  email lost both its attachments. That breaks §3.5, which says an email and its
+  attachments must stay together. The tool now only suppresses a whole
+  email-plus-attachments group, and only when another group has the same email
+  and exactly the same attachments. It can no longer drop an attachment that the
+  kept copy doesn't have.
+
+  2. Cross-mailbox email dedup (§3.3). Two copies of an email now count as the
+  same if their sender, recipients, subject, sent time (converted to UTC) and
+  body match, after ignoring letter case in addresses and line-ending
+  differences. On the sample, mlee's copy of the budget email (DOC-000009) is
+  now recognised as a duplicate of jsmith's (DOC-000001).
+
+  3. Load-file format (§5).
+  - SentDate is now in UTC as YYYY-MM-DDTHH:MM:SSZ; before, it was written with
+    the original offset.
+  - FamilyID and SentDate now come from the top-level email even for nested
+    attachments; before, they came from the immediate parent.
+  - Same output whatever the input order (§6.1): the copy kept is now the one
+    with the lowest DocId, not whichever came first in the file.
+  - CSV quoting is applied only when a value contains a comma or quote, so
+    normal rows are unchanged.
+
+  4. Tests include a regression test on the real sample batch for the ticket,
+  nested attachments, emails that should and shouldn't match, and a check that
+  reversing the input gives the same output.
+
+  5. DECISIONS.md records each place the spec was unclear or contradictory, what
+  I chose and why, what's left and what I'd do next.
+
+  One decision you should own before the interview call: §3.4 says to remove
+  duplicates across the whole batch, but §4 says each custodian's set must be
+  complete on its own. These directly conflict. The usual fix is an extra column
+  listing all custodians, but §5 fixes the columns, so that isn't allowed. I
+  kept whole-batch dedup as the default, because the ticket explicitly asks for
+  cross-mailbox dedup and that is meaningless per custodian. Per-custodian mode
+  is built and tested, and switching is a one-line change in Deduper.Run(Batch).
+  If you'd rather email the interviewer about it, DECISIONS.md already frames
+  the question.
+
+  Still left for you:
+  - AI transcript (item 6): export this conversation with /export and include it
+    in what you send back.
+  - "Working with the AI" in DECISIONS.md: the line about what you checked or
+    pushed back on is a placeholder for you to fill in.
+  - Not done in the time box, and listed as gaps: testing at 2 million documents
+    (everything is held in memory), a test that runs the actual command-line
+    tool, and checking the email matching against messier real-world data.
+
+✻ Churned for 3m 15s · done 8:53 AM
+
+※ recap: I worked through the DedupTool exercise: the missing-attachment fix, cross-mailbox email dedup, load-file format fixes, 25 passing tests and DECISIONS.md are done but not committed. Next, decide whether to keep whole-batch dedup or switch to per-custodian before your call. (turn off recaps in /config)
+
+❯ Please implement better name conventions on variable names to be more         
+  explicit on what are they used for                                            
+
+● Write(src\DedupTool\Deduper.cs)
+  ⎿  Added 122 lines, removed 88 lines
+       35  /// </summary>
+       36  public static class Deduper
+       37  {
+       38 +    private const char FieldSeparator = '\u001f';             
+       39 +                                                              
+       40      public static DedupResult Run(Batch batch) => Run(batch, D
+           edupScope.Global);
+       41 
+       42      public static DedupResult Run(Batch batch, DedupScope scop
+           e)
+       43      {
+       42 -        var byId = new Dictionary<string, Document>(batch.Docu
+          -ments.Count, StringComparer.Ordinal);                         
+       43 -        foreach (var d in batch.Documents)                    
+       44 +        var documentsById = new Dictionary<string, Document>(b
+          +atch.Documents.Count, StringComparer.Ordinal);                
+       45 +        foreach (var document in batch.Documents)             
+       46          {
+       45 -            if (!byId.TryAdd(d.DocId, d))                     
+       46 -                throw new InvalidDataException($"Duplicate doc
+          -Id '{d.DocId}' in batch.");                                   
+       47 +            if (!documentsById.TryAdd(document.DocId, document
+          +))                                                            
+       48 +                throw new InvalidDataException($"Duplicate doc
+          +Id '{document.DocId}' in batch.");                            
+       49          }
+       50 
+       49 -        // Group every document under its top-level ancestor. 
+       50 -        var topOf = new Dictionary<string, Document>(byId.Coun
+          -t, StringComparer.Ordinal);                                   
+       51 -        var families = new Dictionary<string, List<Document>>(
+          -StringComparer.Ordinal);                                      
+       52 -        foreach (var d in batch.Documents)                    
+       51 +        // Group every document under the DocId of its top-lev
+          +el ancestor.                                                  
+       52 +        var topLevelDocumentByDocId = new Dictionary<string, D
+          +ocument>(documentsById.Count, StringComparer.Ordinal);        
+       53 +        var familyMembersByTopLevelId = new Dictionary<string,
+          + List<Document>>(StringComparer.Ordinal);                     
+       54 +        foreach (var document in batch.Documents)             
+       55          {
+       54 -            var top = ResolveTop(d, byId, topOf);             
+       55 -            if (!families.TryGetValue(top.DocId, out var membe
+          -rs))                                                          
+       56 -                families[top.DocId] = members = new List<Docum
+          -ent>();                                                       
+       57 -            members.Add(d);                                   
+       56 +            var topLevelDocument = ResolveTopLevelDocument(doc
+          +ument, documentsById, topLevelDocumentByDocId);               
+       57 +            if (!familyMembersByTopLevelId.TryGetValue(topLeve
+          +lDocument.DocId, out var familyMembers))                      
+       58 +                familyMembersByTopLevelId[topLevelDocument.Doc
+          +Id] = familyMembers = new List<Document>();                   
+       59 +            familyMembers.Add(document);                      
+       60          }
+       61 
+       60 -        // Pick one survivor per family key, deterministically
+          -.                                                             
+       61 -        var survivorByKey = new Dictionary<string, string>(Str
+          -ingComparer.Ordinal);                                         
+       62 -        foreach (var (topId, members) in families)            
+       62 +        // For each distinct family key, keep the family whose
+          + top-level DocId sorts first.                                 
+       63 +        var survivingTopLevelIdByFamilyKey = new Dictionary<st
+          +ring, string>(StringComparer.Ordinal);                        
+       64 +        foreach (var (topLevelId, familyMembers) in familyMemb
+          +ersByTopLevelId)                                              
+       65          {
+       64 -            var key = FamilyKey(byId[topId], members, scope); 
+       65 -            if (!survivorByKey.TryGetValue(key, out var curren
+          -t) || string.CompareOrdinal(topId, current) < 0)              
+       66 -                survivorByKey[key] = topId;                   
+       66 +            var familyKey = BuildFamilyKey(documentsById[topLe
+          +velId], familyMembers, scope);                                
+       67 +            if (!survivingTopLevelIdByFamilyKey.TryGetValue(fa
+          +milyKey, out var currentSurvivorId)                           
+       68 +                || string.CompareOrdinal(topLevelId, currentSu
+          +rvivorId) < 0)                                                
+       69 +            {                                                 
+       70 +                survivingTopLevelIdByFamilyKey[familyKey] = to
+          +pLevelId;                                                     
+       71 +            }                                                 
+       72          }
+       68 -        var survivors = new HashSet<string>(survivorByKey.Valu
+          -es, StringComparer.Ordinal);                                  
+       73 +        var survivingTopLevelIds = new HashSet<string>(survivi
+          +ngTopLevelIdByFamilyKey.Values, StringComparer.Ordinal);      
+       74 
+       70 -        var rows = new List<LoadFileRow>();                   
+       71 -        var suppressed = 0;                                   
+       72 -        foreach (var (topId, members) in families)            
+       75 +        var loadFileRows = new List<LoadFileRow>();           
+       76 +        var suppressedDocumentCount = 0;                      
+       77 +        foreach (var (topLevelId, familyMembers) in familyMemb
+          +ersByTopLevelId)                                              
+       78          {
+       74 -            if (!survivors.Contains(topId))                   
+       79 +            if (!survivingTopLevelIds.Contains(topLevelId))   
+       80              {
+       76 -                suppressed += members.Count;                  
+       81 +                suppressedDocumentCount += familyMembers.Count
+          +;                                                             
+       82                  continue;
+       83              }
+       84 
+       80 -            var top = byId[topId];                            
+       81 -            var sentDate = top.DocType == "email" ? FormatUtc(
+          -top.SentDate, top.DocId) : "";                                
+       82 -            foreach (var d in members)                        
+       85 +            var topLevelDocument = documentsById[topLevelId]; 
+       86 +            var familySentDateUtc = topLevelDocument.DocType =
+          += "email"                                                     
+       87 +                ? FormatSentDateUtc(topLevelDocument.SentDate,
+          + topLevelDocument.DocId)                                      
+       88 +                : "";                                         
+       89 +                                                              
+       90 +            foreach (var member in familyMembers)             
+       91              {
+       84 -                rows.Add(new LoadFileRow                      
+       92 +                loadFileRows.Add(new LoadFileRow              
+       93                  {
+       86 -                    DocId = d.DocId,                          
+       87 -                    FamilyId = topId,                         
+       88 -                    ParentId = d.ParentId ?? "",              
+       89 -                    Custodian = d.Custodian,                  
+       90 -                    DocType = d.DocType,                      
+       91 -                    FileName = d.FileName,                    
+       92 -                    SentDate = sentDate,                      
+       93 -                    Hash = d.Sha256,                          
+       94 +                    DocId = member.DocId,                     
+       95 +                    FamilyId = topLevelId,                    
+       96 +                    ParentId = member.ParentId ?? "",         
+       97 +                    Custodian = member.Custodian,             
+       98 +                    DocType = member.DocType,                 
+       99 +                    FileName = member.FileName,               
+      100 +                    SentDate = familySentDateUtc,             
+      101 +                    Hash = member.Sha256,                     
+      102                  });
+      103              }
+      104          }
+      105 
+      106          // Row order is not significant (SPEC §5), but a stabl
+           e order makes output byte-identical.
+       99 -        rows.Sort((a, b) => string.CompareOrdinal(a.DocId, b.D
+          -ocId));                                                       
+      100 -        return new DedupResult(rows, suppressed);             
+      107 +        loadFileRows.Sort((left, right) => string.CompareOrdin
+          +al(left.DocId, right.DocId));                                 
+      108 +        return new DedupResult(loadFileRows, suppressedDocumen
+          +tCount);                                                      
+      109      }
+      110 
+      103 -    private static Document ResolveTop(Document d, Dictionary<
+          -string, Document> byId, Dictionary<string, Document> topOf)   
+      111 +    /// <summary>                                             
+      112 +    /// Walks the parentId chain up to the document with no pa
+          +rent, caching the                                             
+      113 +    /// answer for every document on the way.                 
+      114 +    /// </summary>                                            
+      115 +    private static Document ResolveTopLevelDocument(          
+      116 +        Document startDocument,                               
+      117 +        Dictionary<string, Document> documentsById,           
+      118 +        Dictionary<string, Document> topLevelDocumentByDocId) 
+      119      {
+      105 -        if (topOf.TryGetValue(d.DocId, out var cached)) return
+          - cached;                                                      
+      120 +        if (topLevelDocumentByDocId.TryGetValue(startDocument.
+          +DocId, out var cachedTopLevel))                               
+      121 +            return cachedTopLevel;                            
+      122 
+      107 -        var path = new List<Document>();                      
+      108 -        var visited = new HashSet<string>(StringComparer.Ordin
+          -al);                                                          
+      109 -        var cur = d;                                          
+      123 +        var ancestorChain = new List<Document>();             
+      124 +        var visitedDocIds = new HashSet<string>(StringComparer
+          +.Ordinal);                                                    
+      125 +        var currentDocument = startDocument;                  
+      126          while (true)
+      127          {
+      112 -            if (topOf.TryGetValue(cur.DocId, out var known)) {
+          - cur = known; break; }                                        
+      113 -            if (!visited.Add(cur.DocId))                      
+      114 -                throw new InvalidDataException($"parentId cycl
+          -e detected at '{cur.DocId}'.");                               
+      115 -            path.Add(cur);                                    
+      116 -            if (cur.ParentId == null) break;                  
+      117 -            if (!byId.TryGetValue(cur.ParentId, out var parent
+          -))                                                            
+      118 -                throw new InvalidDataException($"Document '{cu
+          -r.DocId}' references missing parent '{cur.ParentId}'.");      
+      119 -            cur = parent;                                     
+      128 +            if (topLevelDocumentByDocId.TryGetValue(currentDoc
+          +ument.DocId, out var alreadyResolvedTopLevel))                
+      129 +            {                                                 
+      130 +                currentDocument = alreadyResolvedTopLevel;    
+      131 +                break;                                        
+      132 +            }                                                 
+      133 +            if (!visitedDocIds.Add(currentDocument.DocId))    
+      134 +                throw new InvalidDataException($"parentId cycl
+          +e detected at '{currentDocument.DocId}'.");                   
+      135 +                                                              
+      136 +            ancestorChain.Add(currentDocument);               
+      137 +            if (currentDocument.ParentId == null) break;      
+      138 +                                                              
+      139 +            if (!documentsById.TryGetValue(currentDocument.Par
+          +entId, out var parentDocument))                               
+      140 +                throw new InvalidDataException(               
+      141 +                    $"Document '{currentDocument.DocId}' refer
+          +ences missing parent '{currentDocument.ParentId}'.");         
+      142 +            currentDocument = parentDocument;                 
+      143          }
+      121 -        foreach (var p in path) topOf[p.DocId] = cur;         
+      122 -        return cur;                                           
+      144 +                                                              
+      145 +        var topLevelDocument = currentDocument;               
+      146 +        foreach (var chainDocument in ancestorChain)          
+      147 +            topLevelDocumentByDocId[chainDocument.DocId] = top
+          +LevelDocument;                                                
+      148 +        return topLevelDocument;                              
+      149      }
+      150 
+      151      /// <summary>
+     ...
+      153      /// multiset of attachment hashes, so two families only co
+           llide if suppressing
+      154      /// one loses nothing.
+      155      /// </summary>
+      130 -    internal static string FamilyKey(Document top, List<Docume
+          -nt> members, DedupScope scope)                                
+      156 +    internal static string BuildFamilyKey(Document topLevelDoc
+          +ument, List<Document> familyMembers, DedupScope scope)        
+      157      {
+      132 -        var topKey = top.DocType == "email"                   
+      133 -            ? "email:" + EmailKey(top)                        
+      134 -            : top.DocType + ":" + top.Sha256;                 
+      158 +        var topLevelIdentity = topLevelDocument.DocType == "em
+          +ail"                                                          
+      159 +            ? "email:" + BuildEmailIdentityKey(topLevelDocumen
+          +t)                                                            
+      160 +            : topLevelDocument.DocType + ":" + topLevelDocumen
+          +t.Sha256;                                                     
+      161 
+      136 -        var attachmentHashes = members                        
+      137 -            .Where(m => !ReferenceEquals(m, top))             
+      138 -            .Select(m => m.Sha256)                            
+      139 -            .OrderBy(h => h, StringComparer.Ordinal);         
+      162 +        var sortedAttachmentHashes = familyMembers            
+      163 +            .Where(member => !ReferenceEquals(member, topLevel
+          +Document))                                                    
+      164 +            .Select(attachment => attachment.Sha256)          
+      165 +            .OrderBy(attachmentHash => attachmentHash, StringC
+          +omparer.Ordinal);                                             
+      166 
+      141 -        var sb = new StringBuilder(topKey);                   
+      142 -        foreach (var h in attachmentHashes) sb.Append('|').App
+          -end(h);                                                       
+      167 +        var familyKeyBuilder = new StringBuilder(topLevelIdent
+          +ity);                                                         
+      168 +        foreach (var attachmentHash in sortedAttachmentHashes)
+      169 +            familyKeyBuilder.Append('|').Append(attachmentHash
+          +);                                                            
+      170 
+      171          // Custodian is case-sensitive as given; the batch is 
+           assumed to be consistent.
+      145 -        return scope == DedupScope.PerCustodian ? top.Custodia
+          -n + "\u001f" + sb : sb.ToString();                            
+      172 +        return scope == DedupScope.PerCustodian               
+      173 +            ? topLevelDocument.Custodian + FieldSeparator + fa
+          +milyKeyBuilder                                                
+      174 +            : familyKeyBuilder.ToString();                    
+      175      }
+      176 
+      177      /// <summary>
+     ...
+      179      /// Normalises the things the spec says vary between mailb
+           oxes (encoding, line
+      180      /// endings) plus address case and the sent-date offset.
+      181      /// </summary>
+      153 -    internal static string EmailKey(Document e)               
+      182 +    internal static string BuildEmailIdentityKey(Document emai
+          +l)                                                            
+      183      {
+      155 -        var parts = new[]                                     
+      184 +        var sortedRecipients = (email.To ?? new List<string>()
+          +)                                                             
+      185 +            .Select(NormaliseAddress)                         
+      186 +            .OrderBy(recipient => recipient, StringComparer.Or
+          +dinal);                                                       
+      187 +                                                              
+      188 +        var normalisedFields = new[]                          
+      189          {
+      157 -            NormaliseAddress(e.From),                         
+      158 -            string.Join(";", (e.To ?? new List<string>()).Sele
+          -ct(NormaliseAddress).OrderBy(a => a, StringComparer.Ordinal)),
+      159 -            (e.Subject ?? "").Trim(),                         
+      160 -            TryNormaliseDate(e.SentDate),                     
+      161 -            NormaliseBody(e.Body),                            
+      190 +            NormaliseAddress(email.From),                     
+      191 +            string.Join(";", sortedRecipients),               
+      192 +            (email.Subject ?? "").Trim(),                     
+      193 +            NormaliseDateForKey(email.SentDate),              
+      194 +            NormaliseBody(email.Body),                        
+      195          };
+      163 -        var canonical = string.Join("\u001f", parts);         
+      164 -        return Convert.ToHexString(SHA256.HashData(Encoding.UT
+          -F8.GetBytes(canonical)));                                     
+      196 +        var canonicalEmailText = string.Join(FieldSeparator, n
+          +ormalisedFields);                                             
+      197 +        return Convert.ToHexString(SHA256.HashData(Encoding.UT
+          +F8.GetBytes(canonicalEmailText)));                            
+      198      }
+      199 
+      167 -    private static string NormaliseAddress(string? a) => (a ??
+          - "").Trim().ToLowerInvariant();                               
+      200 +    private static string NormaliseAddress(string? emailAddres
+          +s) => (emailAddress ?? "").Trim().ToLowerInvariant();         
+      201 
+      202      private static string NormaliseBody(string? body)
+      203      {
+      204          if (string.IsNullOrEmpty(body)) return "";
+      172 -        var lines = body.Replace("\r\n", "\n").Replace('\r', '
+          -\n').Split('\n');                                             
+      173 -        return string.Join("\n", lines.Select(l => l.TrimEnd()
+          -)).Trim();                                                    
+      205 +        var bodyLines = body.Replace("\r\n", "\n").Replace('\r
+          +', '\n').Split('\n');                                         
+      206 +        return string.Join("\n", bodyLines.Select(line => line
+          +.TrimEnd())).Trim();                                          
+      207      }
+      208 
+      176 -    private static string TryNormaliseDate(string? s) =>      
+      177 -        TryParseDate(s, out var dto) ? FormatDate(dto) : (s ??
+          - "").Trim();                                                  
+      209 +    /// <summary>Falls back to the trimmed raw text so an unpa
+          +rseable date still compares consistently.</summary>           
+      210 +    private static string NormaliseDateForKey(string? rawSentD
+          +ate) =>                                                       
+      211 +        TryParseSentDate(rawSentDate, out var parsedSentDate) 
+          +? FormatAsUtc(parsedSentDate) : (rawSentDate ?? "").Trim();   
+      212 
+      179 -    private static bool TryParseDate(string? s, out DateTimeOf
+          -fset dto) =>                                                  
+      180 -        DateTimeOffset.TryParse(s, CultureInfo.InvariantCultur
+          -e,                                                            
+      181 -            DateTimeStyles.AssumeUniversal | DateTimeStyles.Al
+          -lowWhiteSpaces, out dto);                                     
+      213 +    private static bool TryParseSentDate(string? rawSentDate, 
+          +out DateTimeOffset parsedSentDate) =>                         
+      214 +        DateTimeOffset.TryParse(rawSentDate, CultureInfo.Invar
+          +iantCulture,                                                  
+      215 +            DateTimeStyles.AssumeUniversal | DateTimeStyles.Al
+          +lowWhiteSpaces, out parsedSentDate);                          
+      216 
+      183 -    private static string FormatDate(DateTimeOffset dto) =>   
+      184 -        dto.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", C
+          -ultureInfo.InvariantCulture);                                 
+      217 +    private static string FormatAsUtc(DateTimeOffset sentDate)
+          + =>                                                           
+      218 +        sentDate.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z
+          +'", CultureInfo.InvariantCulture);                            
+      219 
+      220      /// <summary>SPEC §5: UTC, exactly yyyy-MM-ddTHH:mm:ssZ, f
+           ractional seconds truncated.</summary>
+      187 -    internal static string FormatUtc(string? sentDate, string 
+          -docId)                                                        
+      221 +    internal static string FormatSentDateUtc(string? rawSentDa
+          +te, string emailDocId)                                        
+      222      {
+      189 -        if (string.IsNullOrWhiteSpace(sentDate)) return "";   
+      190 -        if (!TryParseDate(sentDate, out var dto))             
+      191 -            throw new InvalidDataException($"Email '{docId}' h
+          -as unparseable sentDate '{sentDate}'.");                      
+      192 -        return FormatDate(dto);                               
+      223 +        if (string.IsNullOrWhiteSpace(rawSentDate)) return "";
+      224 +        if (!TryParseSentDate(rawSentDate, out var parsedSentD
+          +ate))                                                         
+      225 +            throw new InvalidDataException($"Email '{emailDocI
+          +d}' has unparseable sentDate '{rawSentDate}'.");              
+      226 +        return FormatAsUtc(parsedSentDate);                   
+      227      }
+      228  }
+
+  Read 1 file (ctrl+o to expand)
+
+● Write(src\DedupTool\Program.cs)
+  ⎿  Added 12 lines, removed 9 lines
+      11              return 2;
+      12          }
+      13 
+      14 -        var options = new JsonSerializerOptions { PropertyNameC
+         -aseInsensitive = true };                                       
+      14 +        var batchJsonPath = args[0];                           
+      15 +        var loadFileCsvPath = args[1];                         
+      16 +                                                               
+      17 +        var jsonOptions = new JsonSerializerOptions { PropertyN
+         +ameCaseInsensitive = true };                                   
+      18          Batch batch;
+      16 -        DedupResult result;                                    
+      19 +        DedupResult dedupResult;                               
+      20          try
+      21          {
+      22              // Stream from disk rather than ReadAllText: avoids
+           holding the raw JSON
+      23              // string and the object graph at the same time on 
+          large batches (SPEC §6.2).
+      21 -            using (var stream = File.OpenRead(args[0]))        
+      24 +            using (var batchFileStream = File.OpenRead(batchJso
+         +nPath))                                                        
+      25              {
+      23 -                batch = JsonSerializer.Deserialize<Batch>(strea
+         -m, options)                                                    
+      26 +                batch = JsonSerializer.Deserialize<Batch>(batch
+         +FileStream, jsonOptions)                                       
+      27                          ?? throw new InvalidDataException("Batc
+          h file was empty.");
+      28              }
+      26 -            result = Deduper.Run(batch);                       
+      29 +            dedupResult = Deduper.Run(batch);                  
+      30          }
+      28 -        catch (Exception ex) when (ex is InvalidDataException o
+         -r JsonException or IOException)                                
+      31 +        catch (Exception inputError) when (inputError is Invali
+         +dDataException or JsonException or IOException)                
+      32          {
+      30 -            Console.Error.WriteLine($"error: {ex.Message}");   
+      33 +            Console.Error.WriteLine($"error: {inputError.Messag
+         +e}");                                                          
+      34              return 1;
+      35          }
+      33 -        LoadFileWriter.Write(args[1], result.Rows);            
+      36 +        LoadFileWriter.Write(loadFileCsvPath, dedupResult.Rows)
+         +;                                                              
+      37 
+      35 -        Console.WriteLine($"{batch.BatchId}: {batch.Documents.C
+         -ount} documents in, {result.Rows.Count} out, {result.Suppressed
+         -} suppressed as duplicates.");                                 
+      38 +        Console.WriteLine($"{batch.BatchId}: {batch.Documents.C
+         +ount} documents in, {dedupResult.Rows.Count} out, {dedupResult.
+         +Suppressed} suppressed as duplicates.");                       
+      39          return 0;
+      40      }
+      41  }
+
+● Bash(cd /c/Users/jorge/source/repos/DedupTool && sed -i \
+       -e 's/var sb = new StringBuilder();/var csvBuilder = new
+      StringBuilder();/' \…)
+  ⎿  using System.Text;
+
+     namespace DedupTool;
+     … +40 lines (ctrl+o to expand)
+  ⎿  Updated src\DedupTool\LoadFileWriter.cs +13 -13
+      13      public static string ToCsv(IEnumerable<LoadFileRow> rows)
+      14      {
+      15          // Ingest job expects LF line endings regardless of pla
+          tform.
+      16 -        var sb = new StringBuilder();                          
+      17 -        sb.Append(Header).Append('\n');                        
+      18 -        foreach (var r in rows)                                
+      16 +        var csvBuilder = new StringBuilder();                  
+      17 +        csvBuilder.Append(Header).Append('\n');                
+      18 +        foreach (var row in rows)                              
+      19          {
+      20 -            sb.Append(string.Join(",",                         
+      21 -                Escape(r.DocId), Escape(r.FamilyId), Escape(r.P
+         -arentId), Escape(r.Custodian),                                 
+      22 -                Escape(r.DocType), Escape(r.FileName), Escape(r
+         -.SentDate), Escape(r.Hash))).Append('\n');                     
+      20 +            csvBuilder.Append(string.Join(",",                 
+      21 +                Escape(row.DocId), Escape(row.FamilyId), Escape
+         +(row.ParentId), Escape(row.Custodian),                         
+      22 +                Escape(row.DocType), Escape(row.FileName), Esca
+         +pe(row.SentDate), Escape(row.Hash))).Append('\n');             
+      23          }
+      24 -        return sb.ToString();                                  
+      24 +        return csvBuilder.ToString();                          
+      25      }
+      26 
+      27      /// <summary>
+     ...
+      29      /// Plain values are written unchanged, so ordinary rows ar
+          e byte-identical to before.
+      30      /// Previously a file name such as "Budget, final.xlsx" shi
+          fted every following column.
+      31      /// </summary>
+      32 -    internal static string Escape(string? value)               
+      32 +    internal static string Escape(string? fieldValue)          
+      33      {
+      34 -        if (string.IsNullOrEmpty(value)) return "";            
+      35 -        if (value.IndexOfAny(new[] { ',', '"', '\r', '\n' }) < 
+         -0) return value;                                               
+      36 -        return "\"" + value.Replace("\"", "\"\"") + "\"";      
+      34 +        if (string.IsNullOrEmpty(fieldValue)) return "";       
+      35 +        if (fieldValue.IndexOfAny(new[] { ',', '"', '\r', '\n' 
+         +}) < 0) return fieldValue;                                     
+      36 +        return "\"" + fieldValue.Replace("\"", "\"\"") + "\""; 
+      37      }
+      38 
+      39 -    public static void Write(string path, IEnumerable<LoadFileR
+         -ow> rows)                                                      
+      39 +    public static void Write(string loadFilePath, IEnumerable<L
+         +oadFileRow> rows)                                              
+      40      {
+      41 -        File.WriteAllText(path, ToCsv(rows));                  
+     … +3 lines (ctrl+o to expand)
+
+● Now the CSV helper name and the test file.
+
+● Bash(sed -i 's/\bEscape(/EscapeCsvField(/g' src/DedupTool/LoadFileWriter.cs &&
+      f=test/DedupTool.Tests/DeduperTests.cs && sed -i -E \
+       -e 's/\bB\(/BuildBatch(/g' \…)
+  ⎿  13:        DocId = id, Custodian = custodian, DocType = "loose", FileN
+     ame = id + ".txt", Sha256 = hash, SizeBytes = 10,
+     18:        string subject = "Subject", string body = "Body", params st
+     … +14 lines (ctrl+o to expand)
+  ⎿  Updated src\DedupTool\LoadFileWriter.cs +3 -3
+      18          foreach (var row in rows)
+      19          {
+      20              csvBuilder.Append(string.Join(",",
+      21 -                Escape(row.DocId), Escape(row.FamilyId), Escape
+         -(row.ParentId), Escape(row.Custodian),                         
+      22 -                Escape(row.DocType), Escape(row.FileName), Esca
+         -pe(row.SentDate), Escape(row.Hash))).Append('\n');             
+      21 +                EscapeCsvField(row.DocId), EscapeCsvField(row.F
+         +amilyId), EscapeCsvField(row.ParentId), EscapeCsvField(row.Cust
+         +odian),                                                        
+      22 +                EscapeCsvField(row.DocType), EscapeCsvField(row
+         +.FileName), EscapeCsvField(row.SentDate), EscapeCsvField(row.Ha
+         +sh))).Append('\n');                                            
+      23          }
+      24          return csvBuilder.ToString();
+      25      }
+     ...
+      29      /// Plain values are written unchanged, so ordinary rows ar
+          e byte-identical to before.
+      30      /// Previously a file name such as "Budget, final.xlsx" shi
+          fted every following column.
+      31      /// </summary>
+      32 -    internal static string Escape(string? fieldValue)          
+      32 +    internal static string EscapeCsvField(string? fieldValue)  
+      33      {
+      34          if (string.IsNullOrEmpty(fieldValue)) return "";
+      35          if (fieldValue.IndexOfAny(new[] { ',', '"', '\r', '\n'
+          }) < 0) return fieldValue;
+  ⎿  Updated test\DedupTool.Tests\DeduperTests.cs +78 -78
+       8  {
+       9      // ---------- builders ----------
+      10 
+      11 -    private static Document Loose(string id, string custodian, 
+         -string hash) => new()                                          
+      11 +    private static Document LooseFile((string docId, string cus
+         +todian, string sha256)) => new()                               
+      12      {
+      13          DocId = id, Custodian = custodian, DocType = "loose", F
+          ileName = id + ".txt", Sha256 = hash, SizeBytes = 10,
+      14      };
+      15 
+      16 -    private static Document Email(string id, string custodian, 
+         -string hash,                                                   
+      16 +    private static Document EmailMessage((string docId, string 
+         +custodian, string sha256),                                     
+      17          string sent = "2024-03-05T14:22:00-05:00", string from
+          = "a@example.com",
+      18          string subject = "Subject", string body = "Body", param
+          s string[] to) => new()
+      19      {
+     ...
+      22          Subject = subject, Body = body,
+      23      };
+      24 
+      25 -    private static Document Att(string id, string parent, strin
+         -g custodian, string hash) => new()                             
+      25 +    private static Document Attachment((string docId, string pa
+         +rentDocId, string custodian, string sha256)) => new()          
+      26      {
+      27          DocId = id, ParentId = parent, Custodian = custodian, D
+          ocType = "attachment", FileName = id + ".pdf",
+      28          Sha256 = hash, SizeBytes = 50,
+      29      };
+      30 
+      31 -    private static Batch B(params Document[] docs) => new() { B
+         -atchId = "t", Documents = docs.ToList() };                     
+      31 +    private static Batch BuildBatch(params Document[] documents
+         +) => new() { BatchId = "test-batch", Documents = documents.ToLi
+         +st() };                                                        
+      32 
+      33 -    private static HashSet<string> Ids(DedupResult r) => r.Rows
+         -.Select(x => x.DocId).ToHashSet();                             
+      33 +    private static HashSet<string> KeptDocIds(DedupResult dedup
+         +Result) => dedupResult.Rows.Select(row => row.DocId).ToHashSet(
+         +);                                                             
+      34 
+      35      private static Batch LoadSample()
+      36      {
+      37 -        var path = Path.Combine(AppContext.BaseDirectory, "batc
+         -h-sample.json");                                               
+      38 -        return JsonSerializer.Deserialize<Batch>(File.ReadAllTe
+         -xt(path),                                                      
+      37 +        var sampleBatchPath = Path.Combine(AppContext.BaseDirec
+         +tory, "batch-sample.json");                                    
+      38 +        return JsonSerializer.Deserialize<Batch>(File.ReadAllTe
+         +xt(sampleBatchPath),                                           
+      39              new JsonSerializerOptions { PropertyNameCaseInsensi
+          tive = true })!;
+      40      }
+      41 
+     ...
+      44      [Fact]
+     … +256 lines (ctrl+o to expand)
+
+● The sed didn't catch the builder parameter names, so I'll fix those by hand.
+
+  Read 1 file (ctrl+o to expand)
+
+● Update(test\DedupTool.Tests\DeduperTests.cs)  ⎿  Added 8 lines, removed 7 lines
+       8  {
+       9      // ---------- builders ----------
+      10 
+      11 -    private static Document LooseFile((string docId, string cus
+         -todian, string sha256)) => new()                               
+      11 +    private static Document LooseFile(string docId, string cust
+         +odian, string sha256) => new()                                 
+      12      {
+      13 -        DocId = id, Custodian = custodian, DocType = "loose", F
+         -ileName = id + ".txt", Sha256 = hash, SizeBytes = 10,          
+      13 +        DocId = docId, Custodian = custodian, DocType = "loose"
+         +, FileName = docId + ".txt", Sha256 = sha256, SizeBytes = 10,  
+      14      };
+      15 
+      16 -    private static Document EmailMessage((string docId, string 
+         -custodian, string sha256),                                     
+      16 +    /// <summary>Named arguments match Document fields; <paramr
+         +ef name="to"/> defaults to a single recipient.</summary>       
+      17 +    private static Document EmailMessage(string docId, string c
+         +ustodian, string sha256,                                       
+      18          string sent = "2024-03-05T14:22:00-05:00", string from
+          = "a@example.com",
+      19          string subject = "Subject", string body = "Body", param
+          s string[] to) => new()
+      20      {
+      20 -        DocId = id, Custodian = custodian, DocType = "email", F
+         -ileName = id + ".eml", Sha256 = hash, SizeBytes = 100,         
+      21 +        DocId = docId, Custodian = custodian, DocType = "email"
+         +, FileName = docId + ".eml", Sha256 = sha256, SizeBytes = 100, 
+      22          SentDate = sent, From = from, To = to.Length == 0 ? new
+           List<string> { "b@example.com" } : to.ToList(),
+      23          Subject = subject, Body = body,
+      24      };
+      25 
+      25 -    private static Document Attachment((string docId, string pa
+         -rentDocId, string custodian, string sha256)) => new()          
+      26 +    private static Document Attachment(string docId, string par
+         +entDocId, string custodian, string sha256) => new()            
+      27      {
+      27 -        DocId = id, ParentId = parent, Custodian = custodian, D
+         -ocType = "attachment", FileName = id + ".pdf",                 
+      28 -        Sha256 = hash, SizeBytes = 50,                         
+      28 +        DocId = docId, ParentId = parentDocId, Custodian = cust
+         +odian, DocType = "attachment", FileName = docId + ".pdf",      
+      29 +        Sha256 = sha256, SizeBytes = 50,                       
+      30      };
+      31 
+      32      private static Batch BuildBatch(params Document[] documents
+          ) => new() { BatchId = "test-batch", Documents = documents.ToLi
+          st() };
+
+  Read 1 file (ctrl+o to expand)
+
+● Update(test\DedupTool.Tests\DeduperTests.cs)
+  ⎿  Added 6 lines, removed 2 lines
+       90          var dedupResult = Deduper.Run(batch);
+       91          var keptDocIds = KeptDocIds(dedupResult);
+       92 
+       93 -        foreach (var keptTopLevelDocument in batch.Documents.W
+          -here(document => document.ParentId == null && keptDocIds.Conta
+          -ins(d.DocId)))                                                
+       93 +        var keptTopLevelDocuments = batch.Documents           
+       94 +            .Where(document => document.ParentId == null && ke
+          +ptDocIds.Contains(document.DocId));                           
+       95 +        foreach (var keptTopLevelDocument in keptTopLevelDocum
+          +ents)                                                         
+       96          {
+       95 -            var expectedAttachmentIds = batch.Documents.Where(
+          -document => document.ParentId == keptTopLevelDocument.DocId).S
+          -elect(document => document.DocId);                            
+       97 +            var expectedAttachmentIds = batch.Documents       
+       98 +                .Where(document => document.ParentId == keptTo
+          +pLevelDocument.DocId)                                         
+       99 +                .Select(attachment => attachment.DocId);      
+      100              Assert.All(expectedAttachmentIds, docId => Assert.
+           Contains(docId, keptDocIds));
+      101          }
+      102          // The specific document from the ticket: the vendor r
+           eport on the FW email.
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● Bash(sed -i -E 's/Rows\.Single\(r => r\.DocId == "A2"\)/Rows.Single(row =>
+      row.DocId == "A2")/; s/var csv = LoadFileWriter/var csvOutput =
+      LoadFileWriter/; s/\.xlsx\…)
+  ⎿  69:        Assert.StartsWith("DocID,FamilyID,ParentID,Custodian,DocTyp
+     e,FileName,SentDate,Hash\n", csv);
+     127:        var nestedAttachmentRow = dedupResult.Rows.Single(row => r
+     … +13 lines (ctrl+o to expand)
+  ⎿  Updated test\DedupTool.Tests\DeduperTests.cs +5 -5
+      64      [Fact]
+      65      public void LoadFile_StartsWithFixedHeader()
+      66      {
+      67 -        var csv = LoadFileWriter.ToCsv(Array.Empty<LoadFileRow>
+         -());                                                           
+      67 +        var csvOutput = LoadFileWriter.ToCsv(Array.Empty<LoadFi
+         +leRow>());                                                     
+      68 
+      69          Assert.StartsWith("DocID,FamilyID,ParentID,Custodian,Do
+          cType,FileName,SentDate,Hash\n", csv);
+      70      }
+     ...
+      124              Attachment("A1", "E1", "c1", "inner-eml"),
+      125              Attachment("A2", "A1", "c1", "pdf")));
+      126 
+      127 -        var nestedAttachmentRow = dedupResult.Rows.Single(r =>
+          - r.DocId == "A2");                                            
+      127 +        var nestedAttachmentRow = dedupResult.Rows.Single(row 
+          +=> row.DocId == "A2");                                        
+      128          Assert.Equal("E1", nestedAttachmentRow.FamilyId);
+      129          Assert.Equal("A1", nestedAttachmentRow.ParentId);
+      130          Assert.Equal("2024-03-05T19:22:00Z", nestedAttachmentR
+           ow.SentDate);
+     ...
+      246      [Fact]
+      247      public void Csv_QuotesValuesContainingCommasOrQuotes()
+      248      {
+      249 -        var csv = LoadFileWriter.ToCsv(new[]                  
+      249 +        var csvOutput = LoadFileWriter.ToCsv(new[]            
+      250          {
+      251              new LoadFileRow { DocId = "D1", FamilyId = "D1", F
+           ileName = "Budget, \"final\".xlsx", Hash = "h" },
+      252          });
+     ...
+      257      [Fact]
+      258      public void MissingParent_FailsWithClearError()
+      259      {
+      260 -        var thrownError = Assert.Throws<InvalidDataException>(
+          -() => Deduper.Run(BuildBatch(Attachment("A1", "NOPE", "c1", "h
+          -"))));                                                        
+      261 -        Assert.Contains("NOPE", thrownError.Message);         
+      260 +        var thrownError = Assert.Throws<InvalidDataException>(
+          +() => Deduper.Run(BuildBatch(Attachment("A1", "MISSING-PARENT"
+          +, "c1", "h"))));                                              
+      261 +        Assert.Contains("MISSING-PARENT", thrownError.Message)
+          +;                                                             
+      262      }
+      263  }
+  ⎿  (timeout 5m)
+
+● Bash(cd /c/Users/jorge/source/repos/DedupTool && sed -i -E 's/, csv\);$/,
+      csvOutput);/' test/DedupTool.Tests/DeduperTests.cs && sed -n 64,70p
+      test/DedupTool.Tests/De…)
+  ⎿      [Fact]
+         public void LoadFile_StartsWithFixedHeader()
+         {
+     … +8 lines (ctrl+o to expand)
+  ⎿  Updated test\DedupTool.Tests\DeduperTests.cs +2 -2
+      66      {
+      67          var csvOutput = LoadFileWriter.ToCsv(Array.Empty<LoadFi
+          leRow>());
+      68 
+      69 -        Assert.StartsWith("DocID,FamilyID,ParentID,Custodian,Do
+         -cType,FileName,SentDate,Hash\n", csv);                         
+      69 +        Assert.StartsWith("DocID,FamilyID,ParentID,Custodian,Do
+         +cType,FileName,SentDate,Hash\n", csvOutput);                   
+      70      }
+      71 
+      72      // ---------- INGEST-4471: families stay intact ----------
+     ...
+      251              new LoadFileRow { DocId = "D1", FamilyId = "D1", F
+           ileName = "Budget, \"final\".xlsx", Hash = "h" },
+      252          });
+      253 
+      254 -        Assert.Contains("D1,D1,,,,\"Budget, \"\"final\"\".xlsx
+          -\",,h\n", csv);                                               
+      254 +        Assert.Contains("D1,D1,,,,\"Budget, \"\"final\"\".xlsx
+          +\",,h\n", csvOutput);                                         
+      255      }
+      256 
+      257      [Fact]
+  ⎿  (timeout 5m)
+
+● I renamed the short and vague names across the code and tests so each one says
+  what it holds. The tool's behaviour hasn't changed: all 25 tests still pass,
+  and the load file for the sample batch is byte-for-byte the same as before the
+  renames.
+
+  Deduper.cs (main changes):
+
+  ┌────────────────────────┬────────────────────────────────────────────────┐
+  │         Before         │                     After                      │
+  ├────────────────────────┼────────────────────────────────────────────────┤
+  │ byId                   │ documentsById                                  │
+  ├────────────────────────┼────────────────────────────────────────────────┤
+  │ topOf                  │ topLevelDocumentByDocId                        │
+  ├────────────────────────┼────────────────────────────────────────────────┤
+  │ families / members     │ familyMembersByTopLevelId / familyMembers      │
+  ├────────────────────────┼────────────────────────────────────────────────┤
+  │ topId, top             │ topLevelId, topLevelDocument                   │
+  ├────────────────────────┼────────────────────────────────────────────────┤
+  │ survivorByKey,         │ survivingTopLevelIdByFamilyKey,                │
+  │ survivors, current     │ survivingTopLevelIds, currentSurvivorId        │
+  ├────────────────────────┼────────────────────────────────────────────────┤
+  │ rows, suppressed       │ loadFileRows, suppressedDocumentCount          │
+  ├────────────────────────┼────────────────────────────────────────────────┤
+  │ d, cur, path, visited  │ document, currentDocument, ancestorChain,      │
+  │                        │ visitedDocIds                                  │
+  ├────────────────────────┼────────────────────────────────────────────────┤
+  │ sb, topKey, parts,     │ familyKeyBuilder, topLevelIdentity,            │
+  │ canonical              │ normalisedFields, canonicalEmailText           │
+  ├────────────────────────┼────────────────────────────────────────────────┤
+  │ s, dto, e, a, l        │ rawSentDate, parsedSentDate, email,            │
+  │                        │ emailAddress, line                             │
+  ├────────────────────────┼────────────────────────────────────────────────┤
+  │ ResolveTop, FamilyKey, │ ResolveTopLevelDocument, BuildFamilyKey,       │
+  │  EmailKey, FormatUtc   │ BuildEmailIdentityKey, FormatSentDateUtc       │
+  └────────────────────────┴────────────────────────────────────────────────┘
+
+  I also replaced the repeated "\u001f" with a named constant, FieldSeparator.
+
+  LoadFileWriter.cs: r became row, sb became csvBuilder, value became
+  fieldValue, path became loadFilePath, and Escape became EscapeCsvField.
+
+  Program.cs:
+  - args[0] and args[1] are now named batchJsonPath and loadFileCsvPath.
+  - options became jsonOptions, result became dedupResult, and ex became
+    inputError.
+
+  DeduperTests.cs:
+  - Helpers: B became BuildBatch, Ids became KeptDocIds, Att became Attachment,
+    Loose became LooseFile, and Email became EmailMessage.
+  - Helper parameters: id, hash and parent became docId, sha256 and parentDocId.
+  - Locals: names like result, kept, e2, forward and backward became
+    dedupResult, keptDocIds, secondEmail, csvFromOriginalOrder and
+    csvFromReversedOrder.
+
+  I left the public names alone (Deduper.Run, DedupResult.Rows and Suppressed,
+  and the Document and LoadFileRow properties), because they match the spec's
+  field names. Nothing is committed yet.
+
+✻ Sautéed for 1m 51s · done 9:10 AM
+
+※ recap: You're doing the dedup take-home exercise, and I just renamed variables so the code is clearer, with all 25 tests passing and output unchanged. Next, decide the batch-wide versus per-custodian dedup question before committing. (turn off recaps in /config)
